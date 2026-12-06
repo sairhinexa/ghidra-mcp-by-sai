@@ -1,0 +1,7 @@
+.venv/
+projects/
+.ghidra-user/
+__pycache__/
+*.bak*
+exports/
+*.log
