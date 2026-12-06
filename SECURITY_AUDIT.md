@@ -2,8 +2,8 @@
 
 | | |
 |---|---|
-| **Target** | `ghidra_mcp_server.py` (stdio + streamable-HTTP MCP server), `install_linux.sh`, `uninstall_old_ghidra_mcp.sh` |
-| **Version audited** | 1.0.0 (pre-release) |
+| **Target** | `ghidra_mcp_server.py` (stdio + streamable-HTTP MCP server), `install_linux.sh`, `uninstall_old_ghidra_mcp.sh`, `Dockerfile` |
+| **Version audited** | 1.1.0 (pre-release; adds analysis tools, semantic search, opt-in gdb debugger, Docker) |
 | **Date** | 2026-12-06 |
 | **Method** | Independent manual code review, dynamic testing of the HTTP auth layer with raw sockets, dependency CVE scan (`pip-audit`), regression tests after the fixes |
 | **Result** | Every finding below was **fixed** or is a documented, accepted risk. There is no unauthenticated remote attack path. |
@@ -17,6 +17,7 @@
 | T3 | Local users on the same host | HTTP token, project data |
 | T4 | Supply chain (downloads, pip, npm) | Integrity of the installation |
 | T5 | Resource exhaustion through tool arguments | Availability of the server |
+| T6 | **Executing the analysed binary** via the live debugger | The analyst's machine (arbitrary native code runs) |
 
 ## 2. Summary of findings
 
@@ -35,6 +36,8 @@
 | GMCP-11 | Installer robustness (`die` before definition, unquoted paths) | Info | Fixed |
 | GMCP-12 | Startup refusals exited 0 without a message (found while re-testing) | Low | Fixed |
 | GMCP-13 | Duplicate `Authorization` headers: last one won | Info | Fixed (rejected) |
+| GMCP-14 | Live debugger executes the analysed binary | High (by design) | Off by default; opt-in, Linux only |
+| GMCP-15 | New analysis tools write files (`triage_report`, `generate_yara`) | Low | Fixed (same path fence) |
 
 ## 3. Findings
 
@@ -162,6 +165,20 @@
 - **Description:** `sys.exit("...")` inside `_run_http` was caught by the `finally: os._exit(0)` cleanup, so unsafe configurations stopped silently with exit code 0. That would hide misconfiguration from systemd.
 - **Fix:** validation now runs in `_validate_http_args` before the JVM starts. It prints `ERROR: ...` and exits with code 2.
 
+### GMCP-14: Live debugger executes the analysed binary (High, by design)
+
+- **Description:** the `debug_*` tools drive `gdb` and actually run the target. On malware this is dangerous, and a prompt injection that reaches `debug_start` would launch the sample.
+- **Fix / controls:**
+  - The twelve `debug_*` tools are **hidden unless** `GHIDRA_MCP_ENABLE_DEBUGGER=1` (or `--enable-debugger`), and only on Linux (`os.name != "nt"`).
+  - They carry `destructiveHint`, so a client can require per-call approval.
+  - The server never auto-enables them; the installers and the systemd unit leave them off.
+  - Intended for use in a disposable VM or the container, where the blast radius is contained.
+
+### GMCP-15: New analysis tools that write files (Low)
+
+- **Description:** `triage_report` and `generate_yara` can write a report / rule to disk.
+- **Fix:** both go through the same `_safe_write_path` policy as the exporters (GMCP-02): relative paths land in the export folder, existing files are not overwritten without `overwrite=True`, and credential/start-up paths are refused. The other new tools (`detect_crypto`, `find_vulnerabilities`, `suggest_function_names`, `detect_firmware_base`, `semantic_index`, `semantic_search`) are read-only analysis; semantic embeddings are computed by a local Ollama instance and fall back to offline keyword ranking, so no program data leaves the host.
+
 ## 4. Dynamic test evidence (HTTP auth layer, hardened build)
 
 Raw-socket probes against `POST /mcp`:
@@ -183,8 +200,10 @@ Raw-socket probes against `POST /mcp`:
 
 | Suite | Result |
 |---|---|
-| `tests/security_test.py` (new) | 11/11 PASS |
+| `tests/security_test.py` (code-exec + debugger gating, path fence) | 12/12 PASS |
 | `tests/e2e_test.py` (Windows, stdio, code exec enabled) | 81/81 tool calls OK |
+| New analysis tools (crypto, vulns, YARA, rename, firmware, triage) | verified on a real PE |
+| `debug_*` tools (Kali, gdb, real ELF) | start/registers/stepi/backtrace/continue OK |
 | `tests/http_test.py` (Windows client to Linux server) | PASS |
 | `tests/bridge_test.py` (Claude Desktop `mcp-remote` route) | PASS |
 | `bash -n` on both shell scripts | OK |
@@ -203,5 +222,6 @@ Raw-socket probes against `POST /mcp`:
 - Prefer **stdio** (the default). Use HTTP only when the client is on another machine.
 - For remote use, keep HTTP on `127.0.0.1` and connect with `ssh -L 8082:127.0.0.1:8082 user@host`, or use `--tls-cert/--tls-key`.
 - Leave code execution **off** unless you need it. Set `GHIDRA_MCP_ALLOWED_DIRS` on shared machines.
+- Leave the **debugger off** unless you need it, and only enable it inside a disposable VM or the container — it runs the sample.
 - Analyse live malware in an isolated VM, and keep client tool approvals on.
 - Rotate the token by deleting `.ghidra-user/http_token` and restarting the server.

@@ -114,7 +114,7 @@ c "Creating venv in $PREFIX/.venv..."
 python3 -m venv "$PREFIX/.venv"
 PIP="$PREFIX/.venv/bin/pip"
 "$PIP" install -q --upgrade pip
-"$PIP" install -q "mcp==1.30.0"          # tested version (mcp 2.x renamed FastMCP)
+"$PIP" install -q "mcp==1.30.0" uvicorn   # tested version (mcp 2.x renamed FastMCP)
 DIST="$GHIDRA_DIR/Ghidra/Features/PyGhidra/pypkg/dist"
 "$PIP" install -q packaging
 JPWHL="$(ls "$DIST"/jpype1-*-cp${PYV}-cp${PYV}-manylinux*_${WHL_ARCH}*.whl 2>/dev/null | head -1 || true)"

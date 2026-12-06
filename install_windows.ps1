@@ -115,7 +115,7 @@ $venv = Join-Path $Root '.venv'
 $vpy = Join-Path $venv 'Scripts\python.exe'
 if (-not (Test-Path $vpy)) { Say "Creating venv..."; & $py -m venv $venv }
 & $vpy -m pip install -q --upgrade pip
-& $vpy -m pip install -q "mcp==$McpVersion" packaging
+& $vpy -m pip install -q "mcp==$McpVersion" packaging uvicorn
 if ($LASTEXITCODE -ne 0) { Die "pip install mcp failed" }
 $dist = Join-Path $GhidraHome 'Ghidra\Features\PyGhidra\pypkg\dist'
 $jp = Get-ChildItem $dist -Filter "jpype1-*-cp$pyTag-cp$pyTag-win_amd64.whl" -ErrorAction SilentlyContinue | Select-Object -First 1

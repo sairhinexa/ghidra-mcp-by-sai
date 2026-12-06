@@ -8,7 +8,7 @@ Drive the **full NSA Ghidra 12.2 reverse-engineering suite from Claude** in plai
 
 ## 1. What it is and why it helps
 
-Ghidra-MCP by Sai is a **Model Context Protocol (MCP) server**. It runs Ghidra headless, through PyGhidra, and exposes **103 tools** that an AI assistant such as Claude Desktop or Claude Code can call.
+Ghidra-MCP by Sai is a **Model Context Protocol (MCP) server**. It runs Ghidra headless, through PyGhidra, and exposes **123 tools** (111 with the opt-in native debugger left off) that an AI assistant such as Claude Desktop or Claude Code can call.
 
 | You want to… | Without it | With it |
 |---|---|---|
@@ -18,6 +18,10 @@ Ghidra-MCP by Sai is a **Model Context Protocol (MCP) server**. It runs Ghidra h
 | Solve a CTF crackme | Trace the check by hand | "Find the password check, emulate it with input `AAAA`, and tell me what comparison fails." |
 | Patch a binary | Patch, assemble, export through menus | "NOP the licence check at 0x401234 and export the patched file." |
 | Diff two builds | Set up a Version Tracking session | "Compare `v1.exe` and `v2.exe`: which functions changed?" |
+| Write a one-shot triage report | Read everything and write it up by hand | "Give me a triage report for `sample.exe` with capabilities and IOCs, and save it." |
+| Build a YARA rule | Pick strings by hand | "Generate a YARA rule for this sample." |
+| Find a routine by behaviour | Guess at function names | "Which function decrypts the configuration?" (semantic search) |
+| Watch it actually run | Switch to a separate debugger and re-find everything | "Break at the licence check, run it, and show me the registers." (opt-in, Linux) |
 
 **Who it is for:** malware analysts, CTF players, vulnerability researchers, firmware and IoT reversers, students learning reverse engineering, and SOC/DFIR teams who want quick triage.
 
@@ -25,7 +29,10 @@ Ghidra-MCP by Sai is a **Model Context Protocol (MCP) server**. It runs Ghidra h
 - **Real Ghidra, not a re-implementation.** It uses the official decompiler, analyzers, SLEIGH assembler, P-code emulator, data-type archives and roughly 300 built-in scripts.
 - **No Ghidra GUI or plugin needed.** It runs headless, starts with Claude and works on servers and VMs.
 - **Undo/redo support.** Every change is a transaction, so you can say "undo that rename".
-- **Local or remote.** It can run on the same PC (stdio) or on a Kali/Linux VM reachable over the network (HTTP with a bearer token).
+- **Analysis built in.** One-shot triage reports, crypto-constant detection, a YARA generator, a dangerous-API vulnerability scanner and heuristic auto-renaming.
+- **Natural-language code search.** Ask for a routine by what it does; uses a local embedding model if one is available, otherwise offline keyword ranking. Nothing leaves the machine.
+- **Live debugging (opt-in, Linux).** Drive gdb with breakpoints on the addresses you see in the listing; the load slide is mapped for you. Off by default because it runs the binary.
+- **Local, remote or Docker.** Same PC (stdio), a Kali/Linux VM over token-protected HTTP, or the bundled container.
 - **Secure by default.** See [SECURITY_AUDIT.md](SECURITY_AUDIT.md).
 
 ---
@@ -98,6 +105,20 @@ The installer uses `sudo apt` for the prerequisites. It reuses Kali's `ghidra` p
 ./uninstall_old_ghidra_mcp.sh         # dry run: only lists what it found
 ./uninstall_old_ghidra_mcp.sh --yes   # moves it to the Trash and backs up edited configs
 ```
+
+### Run with Docker
+
+The repository ships a `Dockerfile` that builds a self-contained HTTP server (it downloads Ghidra 12.2 and JDK 25 at build time, both checksum-verified) and runs as a non-root user.
+
+```bash
+docker build -t ghidra-mcp-by-sai .
+# Bind to localhost only; the project, token and exports live in a named volume.
+docker run -d --name ghidra-mcp -p 127.0.0.1:8082:8082 -v ghmcp-data:/data ghidra-mcp-by-sai
+# Read the generated bearer token:
+docker run --rm -v ghmcp-data:/data --entrypoint cat ghidra-mcp-by-sai /data/.ghidra-user/http_token
+```
+
+Mount samples read-only and allow that path: `-v /samples:/samples:ro -e GHIDRA_MCP_ALLOWED_DIRS=/samples`. Connect to it exactly like any HTTP server (§6). Code execution and the debugger stay off unless you add `-e GHIDRA_MCP_ENABLE_CODE_EXEC=1` / `-e GHIDRA_MCP_ENABLE_DEBUGGER=1`.
 
 ---
 
@@ -227,6 +248,21 @@ Start any session with one of these. Claude chooses the tools.
 **Compare**
 - "Import `app_v1.dll` and `app_v2.dll`, compare them, and decompile the functions that changed."
 
+**Triage, crypto, YARA and vulnerabilities**
+- "Give me a full triage report for this sample and save it as `report.md`."
+- "Detect any cryptographic constants and tell me which algorithm they belong to."
+- "Scan for dangerous API call sites and rank them by severity."
+- "Generate a YARA rule for this binary and write it to `sample.yar`."
+- "Suggest names for the FUN_ functions from what they call, and apply them."
+
+**Semantic search**
+- "Index the functions, then find the one that parses the network packet."
+- "Which function checks the license key?"
+
+**Live debugging (opt-in, Linux)**
+- "Start debugging, break at `0x401234`, continue, and show the registers and the stack."
+- "Step three instructions and read 32 bytes at `$rsp`."
+
 **Export**
 - "Export the full decompilation to `sample.c`." This writes into `<project>/exports/`.
 
@@ -236,7 +272,7 @@ Start any session with one of these. Claude chooses the tools.
 
 ---
 
-## 8. Tool reference (103 tools)
+## 8. Tool reference (123 tools)
 
 | Area | Tools |
 |---|---|
@@ -252,8 +288,11 @@ Start any session with one of these. Claude chooses the tools.
 | Comments, bookmarks, equates | `set_comment`, `get_comments`, `list_comments`, `list_bookmarks`, `add_bookmark`, `remove_bookmarks`, `set_equate`, `list_equates` |
 | Data types | `list_data_types`, `get_data_type`, `parse_c_types`, `create_structure`, `edit_structure`, `create_enum`, `create_typedef`, `rename_data_type`, `delete_data_type`, `list_type_archives`, `apply_type_archive` |
 | Emulation & diff | `emulate`, `compare_programs` |
+| Analysis & triage | `binary_overview`, `triage_report`, `detect_crypto`, `find_vulnerabilities`, `generate_yara`, `suggest_function_names`, `detect_firmware_base` |
+| Semantic search | `semantic_index`, `semantic_search` |
 | Export | `list_exporters`, `export_program` (C/C++, ASCII, HTML, XML, SARIF, raw, Intel Hex, original file with patches, .gzf), `export_decompilation` |
 | Scripting (**opt-in**) | `list_scripts`, `run_script`, `write_script`, `execute_python` |
+| Live debugging (**opt-in, Linux**) | `debug_start`, `debug_breakpoint`, `debug_continue`, `debug_step`, `debug_stepi`, `debug_finish`, `debug_registers`, `debug_read_memory`, `debug_backtrace`, `debug_evaluate`, `debug_status`, `debug_stop` |
 
 ---
 
@@ -266,6 +305,8 @@ Binaries you analyse are **attacker-controlled**. Their strings can contain text
   - Exports go to `<project>/exports` (or `GHIDRA_MCP_EXPORT_DIR`), and existing files are never overwritten unless you ask.
   - Credential stores, SSH keys, browser profiles, shell start-up files and the server's own token are always refused.
   - Set `GHIDRA_MCP_ALLOWED_DIRS=/samples:/work` (`;` on Windows) for a strict allow-list.
+- **Live debugging is off by default.** The `debug_*` tools *run the target binary*, so they appear only with `GHIDRA_MCP_ENABLE_DEBUGGER=1` (or `--enable-debugger`) and only on Linux. Use them in a disposable VM.
+- **Semantic search stays local.** Embeddings use a local Ollama model if present; otherwise it falls back to offline keyword ranking. Nothing is sent off the machine.
 - `GHIDRA_MCP_DISABLE_TOOLS=delete_program,patch_bytes` hides any tools you don't want.
 - **HTTP protections:**
   - A 256-bit bearer token, compared in constant time and never logged.
@@ -284,6 +325,9 @@ The full audit, with evidence and test results, is in [SECURITY_AUDIT.md](SECURI
 | `GHIDRA_MCP_PROJECT_DIR` / `GHIDRA_MCP_PROJECT_NAME` | `~/ghidra_mcp_projects` / `GhidraMCP` | Ghidra project location |
 | `GHIDRA_MCP_AUTOSAVE` | `1` | Save open programs on exit |
 | `GHIDRA_MCP_ENABLE_CODE_EXEC` | off | Expose the scripting tools |
+| `GHIDRA_MCP_ENABLE_DEBUGGER` | off | Expose the `debug_*` tools (Linux; runs the binary) |
+| `GHIDRA_MCP_EMBED_MODEL` | `nomic-embed-text` | Ollama model for semantic search |
+| `GHIDRA_MCP_OLLAMA_HOST` | `http://127.0.0.1:11434` | Ollama endpoint for embeddings |
 | `GHIDRA_MCP_ALLOWED_DIRS` | (unset) | Strict allow-list for file paths |
 | `GHIDRA_MCP_EXPORT_DIR` | `<project>/exports` | Where exports go |
 | `GHIDRA_MCP_DISABLE_TOOLS` | (unset) | Comma-separated tools to hide |
@@ -307,6 +351,8 @@ The full audit, with evidence and test results, is in [SECURITY_AUDIT.md](SECURI
 | `401 Unauthorized` | Wrong or missing token. Re-read `.ghidra-user/http_token`. In Claude Desktop, keep `Authorization:${AUTH_HEADER}` with no space. |
 | `write: … is outside the export folder` | Use a plain file name (it goes to `<project>/exports`) or add the folder to `GHIDRA_MCP_ALLOWED_DIRS`. |
 | `execute_python` missing | Code execution is off by default. Set `GHIDRA_MCP_ENABLE_CODE_EXEC=1`. |
+| `debug_*` tools missing | The debugger is off by default and Linux only. Set `GHIDRA_MCP_ENABLE_DEBUGGER=1` on Linux, with `gdb` installed. |
+| `semantic_search` says "keyword" mode | No embedding model found. Run `ollama pull nomic-embed-text` (or set `GHIDRA_MCP_EMBED_MODEL`); keyword search still works offline. |
 | JPype "Java slot is null" warnings | Harmless. The installers use the JPype build bundled with Ghidra to avoid them. |
 
 ---

@@ -30,6 +30,7 @@ import contextlib
 import functools
 import hashlib
 import io
+import json
 import os
 import re
 import sys
@@ -48,7 +49,7 @@ sys.stdout = sys.stderr
 from mcp.server.fastmcp import FastMCP  # noqa: E402
 
 SERVER_NAME = "Ghidra-MCP by Sai"
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 
 mcp = FastMCP(
     SERVER_NAME,
@@ -75,6 +76,12 @@ def _env_flag(name: str) -> bool:
 # binary can try to prompt-inject the model into calling them.
 CODE_EXEC_TOOLS = {"execute_python", "write_script", "run_script"}
 CODE_EXEC_ENABLED = _env_flag("GHIDRA_MCP_ENABLE_CODE_EXEC") or "--enable-code-exec" in sys.argv
+# Live debugging actually RUNS the target binary. Off by default; Linux only (uses gdb).
+DEBUGGER_TOOLS = {"debug_start", "debug_breakpoint", "debug_continue", "debug_step", "debug_stepi",
+                  "debug_finish", "debug_registers", "debug_read_memory", "debug_backtrace",
+                  "debug_evaluate", "debug_status", "debug_stop"}
+DEBUGGER_ENABLED = (_env_flag("GHIDRA_MCP_ENABLE_DEBUGGER") or "--enable-debugger" in sys.argv) \
+    and os.name != "nt"
 DISABLED_TOOLS = {t.strip() for t in os.environ.get("GHIDRA_MCP_DISABLE_TOOLS", "").split(",") if t.strip()}
 MAX_EMULATE_STEPS = 10_000_000
 MAX_MEMORY_BLOCK = 256 * 1024 * 1024
@@ -166,6 +173,8 @@ class _State:
     current: Optional[str] = None
     decompilers: dict = {}       # pathname -> DecompInterface
     ghidra_version: str = "?"
+    semantic: dict = {}          # pathname -> {mode, model, items:[{entry,name,sig,text,vec}]}
+    gdb = None                   # live GdbSession (debugger, opt-in)
 
 
 S = _State()
@@ -248,6 +257,12 @@ def _shutdown():
     if not S.started:
         return
     autosave = os.environ.get("GHIDRA_MCP_AUTOSAVE", "1") != "0"
+    if S.gdb is not None:
+        try:
+            S.gdb.close()
+        except Exception:
+            pass
+        S.gdb = None
     try:
         _close_project(save=autosave)
     except Exception:
@@ -264,7 +279,9 @@ _GHIDRA_LOCK = threading.RLock()   # serialize Ghidra access (several HTTP clien
 
 _DESTRUCTIVE = {"delete_program", "execute_python", "write_script", "run_script", "export_program",
                 "export_decompilation", "project_open", "patch_bytes", "clear_code",
-                "delete_function", "delete_data_type", "delete_label", "rebase_program"}
+                "delete_function", "delete_data_type", "delete_label", "rebase_program",
+                "debug_start", "debug_continue", "debug_step", "debug_stepi", "debug_finish",
+                "debug_stop"}
 
 
 def tool(fn):
@@ -291,7 +308,10 @@ def tool(fn):
         return await anyio.to_thread.run_sync(functools.partial(call, *args, **kwargs))
 
     name = fn.__name__
-    if (name in CODE_EXEC_TOOLS and not CODE_EXEC_ENABLED) or name in DISABLED_TOOLS:
+    hidden = ((name in CODE_EXEC_TOOLS and not CODE_EXEC_ENABLED)
+              or (name in DEBUGGER_TOOLS and not DEBUGGER_ENABLED)
+              or name in DISABLED_TOOLS)
+    if hidden:
         return wrapper                    # defined (internal callers use __wrapped__) but not exposed
     from mcp.types import ToolAnnotations
     ann = ToolAnnotations(destructiveHint=name in _DESTRUCTIVE)
@@ -2854,6 +2874,983 @@ def binary_overview(program: Optional[str] = None) -> dict:
         "largest_functions": [_func_summary(f) for f in funcs],
         "interesting_strings": [{"address": s["address"], "string": s["string"][:200]} for s in strings],
     }
+
+
+# --- Analysis helpers (triage, crypto, YARA, vulns, firmware) ---
+def _scan_memory(p, cap_total: int = 48 * 1024 * 1024, cap_block: int = 16 * 1024 * 1024):
+    """Yield (block_name, start_address, bytes) for initialized memory, capped so a huge image
+    cannot exhaust memory. Returns a list of tuples."""
+    import jpype
+    out, total = [], 0
+    for b in p.getMemory().getBlocks():
+        if not b.isInitialized() or total >= cap_total:
+            continue
+        n = int(min(int(b.getSize()), cap_block, cap_total - total))
+        if n <= 0:
+            continue
+        arr = jpype.JArray(jpype.JByte)(n)
+        try:
+            got = int(b.getBytes(b.getStart(), arr, 0, n))
+        except Exception:
+            try:
+                got = int(b.getBytes(b.getStart(), arr))
+            except Exception:
+                continue
+        try:
+            data = bytes(memoryview(arr))
+        except Exception:
+            data = _pybytes(arr)
+        if 0 < got < len(data):
+            data = data[:got]
+        out.append((str(b.getName()), b.getStart(), data))
+        total += len(data)
+    return out
+
+
+_IOC_RX = {
+    "urls": re.compile(r"\bhttps?://[^\s\"'<>\\)]{4,200}", re.I),
+    "ipv4": re.compile(r"\b(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)\b"),
+    "emails": re.compile(r"\b[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9.-]{1,180}\.[A-Za-z]{2,24}\b"),
+    "domains": re.compile(r"\b(?:[a-z0-9-]{1,63}\.)+(?:com|net|org|info|biz|ru|cn|top|xyz|io|co|me|su|onion|gg|tk|pw|cc|site|online|shop)\b", re.I),
+    "win_paths": re.compile(r"\b[A-Za-z]:\\\\?[^\s\"'<>|*?]{2,200}"),
+    "unix_paths": re.compile(r"(?<![\w.])/(?:usr|etc|tmp|var|bin|sbin|opt|home|root|dev|proc)/[^\s\"'<>|]{2,200}"),
+    "registry": re.compile(r"\b(?:HKLM|HKCU|HKCR|HKU|HKCC|SOFTWARE|SYSTEM)\\[^\s\"'<>|]{2,200}", re.I),
+    "mutexes": re.compile(r"\b(?:Global|Local|Session)\\[^\s\"'<>|]{2,120}"),
+    "bitcoin": re.compile(r"\b(?:bc1[a-z0-9]{25,60}|[13][a-km-zA-HJ-NP-Z1-9]{25,34})\b"),
+    "registry_run": re.compile(r"(?:CurrentVersion\\Run[^\s\"'<>|]*)", re.I),
+}
+_IOC_NOISE = re.compile(r"schemas?\.|w3\.org|example\.(com|org)|microsoft\.com/.*schema|\.xmlns", re.I)
+
+
+def _extract_iocs(strings) -> dict:
+    out = {k: set() for k in _IOC_RX}
+    for v in strings:
+        if not v:
+            continue
+        for k, rx in _IOC_RX.items():
+            for m in rx.findall(v):
+                s = m if isinstance(m, str) else m[0]
+                if k in ("urls", "domains") and _IOC_NOISE.search(s):
+                    continue
+                if k == "ipv4" and s in ("0.0.0.0", "127.0.0.1", "255.255.255.255"):
+                    continue
+                out[k].add(s.strip().rstrip(".,);"))
+    return {k: sorted(v)[:60] for k, v in out.items() if v}
+
+
+def _capabilities(suspicious, iocs, crypto_algos) -> list:
+    blob = " ".join(suspicious).lower()
+    caps = []
+
+    def has(*words):
+        return all(any(w in n for n in [blob]) for w in words)
+    if "virtualalloc" in blob and "writeprocessmemory" in blob and "createremotethread" in blob:
+        caps.append("Process injection (VirtualAllocEx/WriteProcessMemory/CreateRemoteThread)")
+    if "getprocaddress" in blob and "loadlibrary" in blob:
+        caps.append("Dynamic API resolution (LoadLibrary/GetProcAddress)")
+    if any(w in blob for w in ("internet", "winhttp", "urldownload", "socket", "connect", "wsastartup", "send", "recv")) or iocs.get("urls") or iocs.get("domains"):
+        caps.append("Network communication")
+    if any(w in blob for w in ("regsetvalue", "regcreatekey")) or iocs.get("registry_run"):
+        caps.append("Registry persistence")
+    if any(w in blob for w in ("shellexecute", "createprocess", "winexec", "system", "popen", "exec")):
+        caps.append("Process/command execution")
+    if any(w in blob for w in ("isdebuggerpresent", "checkremotedebugger", "ptrace", "ntquery", "outputdebug")):
+        caps.append("Anti-debug / anti-analysis")
+    if any(w in blob for w in ("getasynckeystate", "setwindowshookex", "getkeyboardstate", "getrawinputdata")):
+        caps.append("Keylogging / input capture")
+    if any(w in blob for w in ("crypt", "bcrypt", "aes", "rc4", "des")) or crypto_algos:
+        caps.append("Cryptography / encoding" + (f" ({', '.join(crypto_algos)})" if crypto_algos else ""))
+    if any(w in blob for w in ("createfile", "writefile", "deletefile", "movefile", "findfirstfile")):
+        caps.append("File system access")
+    if any(w in blob for w in ("createservice", "openscmanager", "startservice")):
+        caps.append("Windows service control")
+    if any(w in blob for w in ("createtoolhelp32snapshot", "process32", "enumprocesses")):
+        caps.append("Process enumeration")
+    return caps
+
+
+# --- Analysis tools ---
+@tool
+def detect_crypto(program: Optional[str] = None, max_hits_each: int = 8) -> dict:
+    """Scan initialized memory for well-known cryptographic / encoding constants - AES S-boxes,
+    MD5/SHA/MD4 init and round constants, CRC-32 polynomial, TEA/XTEA delta, Blowfish P-array,
+    Base64 alphabets, ChaCha/Salsa 'expand 32-byte k' - and list crypto-related imports. A hit
+    means the constant is present, which strongly suggests but does not prove the algorithm is used."""
+    import struct
+    p = _prog(program)
+    words = [
+        ("MD5", "A init / sine table[0] 0xd76aa478", 0xd76aa478),
+        ("MD4/MD5", "C init 0x98badcfe", 0x98badcfe),
+        ("SHA-1", "H4 init 0xc3d2e1f0", 0xc3d2e1f0),
+        ("SHA-256", "H0 init 0x6a09e667", 0x6a09e667),
+        ("SHA-256", "K[0] 0x428a2f98", 0x428a2f98),
+        ("SHA-512", "K[0] hi 0x428a2f98", 0x428a2f98),
+        ("CRC-32", "reflected poly 0xedb88320", 0xedb88320),
+        ("CRC-32", "normal poly 0x04c11db7", 0x04c11db7),
+        ("TEA/XTEA", "delta 0x9e3779b9", 0x9e3779b9),
+        ("Blowfish", "P[0] = pi 0x243f6a88", 0x243f6a88),
+    ]
+    byte_sigs = [
+        ("AES", "forward S-box", "637c777bf26b6fc53001672bfed7ab76"),
+        ("AES", "inverse S-box", "52096ad53036a538bf40a39e81f3d7fb"),
+        ("AES", "Te0 table start", "c66363a5f87c7c84ee7777996ff2f20d"),
+    ]
+    str_sigs = [
+        ("ChaCha20/Salsa20", "sigma 'expand 32-byte k'", b"expand 32-byte k"),
+        ("ChaCha20/Salsa20", "tau 'expand 16-byte k'", b"expand 16-byte k"),
+        ("Base64", "standard alphabet", b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"),
+        ("Base64", "URL-safe alphabet", b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"),
+    ]
+    sigs = []
+    for algo, label, const in words:
+        sigs.append((algo, label + " (LE)", struct.pack("<I", const)))
+        sigs.append((algo, label + " (BE)", struct.pack(">I", const)))
+    for algo, label, hx in byte_sigs:
+        sigs.append((algo, label, bytes.fromhex(hx)))
+    for algo, label, raw in str_sigs:
+        sigs.append((algo, label, raw))
+    found: dict = {}
+    for bname, start, data in _scan_memory(p):
+        for algo, label, sig in sigs:
+            idx, cnt = data.find(sig), 0
+            while idx != -1 and cnt < max_hits_each:
+                found.setdefault(algo, []).append(
+                    {"detail": label, "address": str(start.add(idx)), "block": bname})
+                cnt += 1
+                idx = data.find(sig, idx + 1)
+    crx = re.compile(r"Crypt|BCrypt|NCrypt|AES|RSA|SHA\d|MD[45]|HMAC|EVP_|RAND_|BN_|RC4|3?DES|"
+                     r"Blowfish|Twofish|ChaCha|Salsa|bcrypt_|sodium|mbedtls|libcrypto|CryptoAPI", re.I)
+    imps = sorted({str(s.getName()) for s in p.getSymbolTable().getExternalSymbols()
+                   if crx.search(str(s.getName()))})
+    return {"algorithms": sorted(found), "constants_found": found, "crypto_imports": imps}
+
+
+_DANGEROUS_APIS = {
+    "gets": ("high", "no bounds check, always exploitable"),
+    "strcpy": ("high", "unbounded copy into fixed buffer"),
+    "strcat": ("high", "unbounded concatenation"),
+    "sprintf": ("high", "formats into a fixed buffer with no size limit"),
+    "vsprintf": ("high", "formats into a fixed buffer with no size limit"),
+    "scanf": ("high", "%s without width -> overflow"),
+    "sscanf": ("medium", "%s without width -> overflow"),
+    "system": ("high", "command injection if any argument is attacker-influenced"),
+    "popen": ("high", "command injection via shell"),
+    "execl": ("medium", "process execution"),
+    "execve": ("medium", "process execution"),
+    "WinExec": ("high", "command execution"),
+    "ShellExecuteA": ("medium", "process/command execution"),
+    "CreateProcessA": ("medium", "process execution"),
+    "memcpy": ("medium", "overflow if length is attacker-controlled"),
+    "memmove": ("medium", "overflow if length is attacker-controlled"),
+    "strncpy": ("low", "does not null-terminate on truncation"),
+    "strncat": ("low", "size argument is remaining space, often miscomputed"),
+    "alloca": ("medium", "stack exhaustion if size is attacker-controlled"),
+    "realpath": ("low", "classic fixed PATH_MAX buffer overflow"),
+    "getwd": ("medium", "no buffer size argument"),
+}
+
+
+@tool
+def find_vulnerabilities(program: Optional[str] = None, max_sites: int = 200) -> dict:
+    """Find call sites of dangerous C / Win32 APIs (unbounded copies, format strings, command
+    execution) and report the calling function and the decompiled call line, ranked by severity.
+    A starting point for bug hunting - every hit needs manual confirmation of exploitability."""
+    p = _prog(program)
+    fm, rm, st = p.getFunctionManager(), p.getReferenceManager(), p.getSymbolTable()
+    out, dec_cache = [], {}
+    for name, (sev, reason) in _DANGEROUS_APIS.items():
+        addrs = set()
+        try:
+            for sym in st.getSymbols(name):
+                addrs.add(sym.getAddress())
+        except Exception:
+            pass
+        f = _find_function_by_name(p, name)
+        if f is not None:
+            addrs.add(f.getEntryPoint())
+        for a in addrs:
+            for r in rm.getReferencesTo(a):
+                fr = r.getFromAddress()
+                caller = fm.getFunctionContaining(fr)
+                cname = str(caller.getName(True)) if caller else None
+                line = None
+                if caller is not None:
+                    key = str(caller.getEntryPoint())
+                    if key not in dec_cache:
+                        try:
+                            dec_cache[key] = str(_decompile(p, caller, 20).getDecompiledFunction().getC())
+                        except Exception:
+                            dec_cache[key] = ""
+                    for ln in dec_cache[key].splitlines():
+                        if name in ln:
+                            line = ln.strip()[:200]
+                            break
+                out.append({"api": name, "severity": sev, "reason": reason,
+                            "call_site": str(fr), "caller": cname, "line": line})
+                if len(out) >= max_sites:
+                    break
+            if len(out) >= max_sites:
+                break
+        if len(out) >= max_sites:
+            break
+    order = {"high": 0, "medium": 1, "low": 2}
+    out.sort(key=lambda x: order.get(x["severity"], 3))
+    return {"total": len(out), "sites": out}
+
+
+@tool
+def generate_yara(program: Optional[str] = None, rule_name: Optional[str] = None,
+                  max_strings: int = 20, min_length: int = 6,
+                  output_path: Optional[str] = None, overwrite: bool = False) -> dict:
+    """Generate a YARA rule from the sample's most distinctive printable strings (plus a PE/ELF
+    magic check), ready to tune for hunting. Review before deploying. With output_path, also write
+    the .yar file (to the export folder by default)."""
+    p = _prog(program)
+    info = program_info.__wrapped__(program)
+    base = re.sub(r"\W+", "_", Path(str(p.getName())).stem) or "sample"
+    if base[0].isdigit():
+        base = "r_" + base
+    name = re.sub(r"\W+", "_", rule_name) if rule_name else base
+    printable = re.compile(r"^[\x20-\x7e]+$")
+    interesting = re.compile(r"https?://|\\\\|[A-Za-z]:\\|\.dll|\.exe|cmd|powershell|%s|%d|"
+                             r"error|fail|key|token|user|pass|mutex|\.onion|/c |-enc", re.I)
+    seen, cand = set(), []
+    for s in search_strings.__wrapped__(None, min_length, False, 0, 5000, program)["strings"]:
+        v = s["string"]
+        if not v or len(v) > 120 or not printable.match(v) or v.lower() in seen:
+            continue
+        seen.add(v.lower())
+        cand.append(v)
+    cand.sort(key=lambda v: (0 if interesting.search(v) else 1, -len(v)))
+    picked = cand[:max_strings]
+
+    def esc(v):
+        return v.replace("\\", "\\\\").replace('"', '\\"')
+    fmt = info.get("format", "") or ""
+    if fmt.startswith("Portable"):
+        magic = "uint16(0) == 0x5A4D"
+    elif "ELF" in fmt:
+        magic = "uint32(0) == 0x464C457F"
+    else:
+        magic = "true"
+    thresh = max(1, min(4, len(picked) // 3)) if picked else 0
+    lines = [f"rule {name}", "{", "    meta:",
+             f'        description = "Auto-generated from {p.getName()} by Ghidra-MCP by Sai"',
+             f'        md5 = "{info.get("md5", "")}"',
+             f'        sha256 = "{info.get("sha256", "")}"']
+    if picked:
+        lines.append("    strings:")
+        for i, v in enumerate(picked):
+            lines.append(f'        $s{i} = "{esc(v)}" ascii wide')
+    lines.append("    condition:")
+    lines.append(f"        {magic} and {thresh} of ($s*)" if picked else f"        {magic}")
+    lines.append("}")
+    rule = "\n".join(lines) + "\n"
+    res = {"rule": rule, "string_count": len(picked)}
+    if output_path:
+        path = _safe_write_path(output_path, overwrite)
+        Path(path).write_text(rule, encoding="utf-8")
+        res["written"] = path
+    return res
+
+
+@tool
+def suggest_function_names(apply: bool = False, limit: int = 400,
+                           program: Optional[str] = None) -> dict:
+    """Propose readable names for default-named functions (FUN_/SUB_/...) from a distinctive string
+    they reference or the imports they call. With apply=True, rename them (reversible with undo).
+    Heuristic - review the suggestions; it will not understand logic the way a human does."""
+    p = _prog(program)
+    fm = p.getFunctionManager()
+    listing = p.getListing()
+    default_rx = re.compile(r"^(FUN_|SUB_|thunk_FUN_|FUN|caseD_)", re.I)
+    used = {str(f.getName()) for f in fm.getFunctions(True)}
+
+    def slug(s, prefix):
+        s = re.sub(r"[^A-Za-z0-9]+", "_", s).strip("_")[:28]
+        if not s:
+            return None
+        if s[0].isdigit():
+            s = "_" + s
+        return prefix + s
+
+    def uniq(nm):
+        base, i = nm, 1
+        while nm in used:
+            i += 1
+            nm = f"{base}_{i}"
+        used.add(nm)
+        return nm
+
+    out, n, renamed = [], 0, 0
+    for f in fm.getFunctions(True):
+        if f.isThunk() or f.isExternal():
+            continue
+        cur = str(f.getName())
+        if not default_rx.match(cur):
+            continue
+        n += 1
+        if n > limit:
+            break
+        suggestion = None
+        # a distinctive referenced string?
+        try:
+            for ins in listing.getInstructions(f.getBody(), True):
+                for ref in ins.getReferencesFrom():
+                    d = listing.getDataAt(ref.getToAddress())
+                    if d is not None and d.hasStringValue():
+                        sv = str(d.getValue())
+                        if 3 <= len(sv) <= 40 and re.search(r"[A-Za-z]{3}", sv):
+                            suggestion = slug(sv, "s_")
+                            break
+                if suggestion:
+                    break
+        except Exception:
+            pass
+        if not suggestion:
+            try:
+                called = [str(c.getName()) for c in f.getCalledFunctions(_monitor())
+                          if not str(c.getName()).startswith(("FUN_", "SUB_"))]
+            except Exception:
+                called = []
+            if called:
+                suggestion = slug(max(called, key=len), "")
+                if suggestion:
+                    suggestion = suggestion + "_wrapper"
+        if not suggestion:
+            continue
+        suggestion = uniq(suggestion)
+        item = {"entry": str(f.getEntryPoint()), "old": cur, "suggested": suggestion}
+        if apply:
+            try:
+                with _tx(p, "suggest_function_names"):
+                    f.setName(suggestion, _source_user())
+                item["applied"] = True
+                renamed += 1
+            except Exception as e:
+                item["applied"] = False
+                item["error"] = str(e)
+        out.append(item)
+    if apply and renamed:
+        _save(p)
+    return {"candidates_examined": n, "suggestions": out, "renamed": renamed if apply else 0}
+
+
+@tool
+def detect_firmware_base(program: Optional[str] = None, alignment: int = 0x1000,
+                         max_candidates: int = 5) -> dict:
+    """For raw / firmware images: guess the load base address by testing candidate bases and
+    counting how many 32-bit words in the image, read as absolute pointers, land on the start of a
+    detected string. Returns ranked candidates. Then re-import with base_address, or rebase_program."""
+    import struct
+    import collections
+    p = _prog(program)
+    blocks = _scan_memory(p, cap_total=8 * 1024 * 1024, cap_block=8 * 1024 * 1024)
+    if not blocks:
+        return {"candidates": [], "note": "no initialized memory to analyze"}
+    _, _, data = blocks[0]
+    size = len(data)
+    little = p.getLanguage().getProcessor() and not p.getLanguage().isBigEndian()
+    fmt = "<I" if little else ">I"
+    str_offsets, i = set(), 0
+    while i < size:
+        j = i
+        while j < size and 0x20 <= data[j] < 0x7f:
+            j += 1
+        if j - i >= 6 and j < size and data[j] == 0:
+            str_offsets.add(i)
+            i = j + 1
+        else:
+            i = j + 1 if j > i else i + 1
+    ptrs = [struct.unpack_from(fmt, data, k)[0] for k in range(0, size - 3, 4)]
+    sample = ptrs[:200000]
+    fixed = [0x0, 0x08000000, 0x08008000, 0x1FC00000, 0x9FC00000, 0x80000000, 0xBFC00000,
+             0x40000000, 0x10000000, 0x20000000, 0x00010000, 0xC0000000, 0x00008000]
+    hi = collections.Counter((pp & 0xFFF00000) for pp in sample if pp > 0x1000)
+    cands = sorted({b for b in fixed + [b for b, _ in hi.most_common(12)]})
+    scored = []
+    for base in cands:
+        hits = 0
+        for pp in sample:
+            o = pp - base
+            if 0 <= o < size and o in str_offsets:
+                hits += 1
+        if hits:
+            scored.append((base, hits))
+    scored.sort(key=lambda x: -x[1])
+    return {"detected_strings": len(str_offsets),
+            "candidates": [{"base": hex(b), "string_pointer_hits": h} for b, h in scored[:max_candidates]],
+            "note": "Heuristic. Pick the base with the most hits, then import_file(base_address=...) "
+                    "or rebase_program. Few/zero hits => not a flat raw image, or wrong endianness."}
+
+
+@tool
+def triage_report(program: Optional[str] = None, output_path: Optional[str] = None,
+                  overwrite: bool = False) -> dict:
+    """One-call triage: a Markdown report with a summary, inferred capabilities, suspicious imports,
+    crypto constants, dangerous call sites and IOCs (URLs, IPs, domains, registry keys, paths,
+    mutexes, wallets). Pass output_path to also save it (to the export folder by default)."""
+    p = _prog(program)
+    ov = binary_overview.__wrapped__(program)
+    info = ov["info"]
+    crypto = detect_crypto.__wrapped__(program)
+    vulns = find_vulnerabilities.__wrapped__(program, 60)
+    allstr = [s["string"] for s in
+              search_strings.__wrapped__(None, 5, False, 0, 8000, program)["strings"]]
+    iocs = _extract_iocs(allstr)
+    caps = _capabilities(ov["suspicious_imports"], iocs, crypto["algorithms"])
+
+    def tbl(title, items):
+        if not items:
+            return ""
+        return f"\n### {title}\n" + "\n".join(f"- `{x}`" for x in items[:40]) + "\n"
+    md = [f"# Triage report: {info.get('name')}", "",
+          f"- **Format:** {info.get('format')}  ",
+          f"- **Architecture:** {info.get('language')} ({info.get('endian')}-endian)  ",
+          f"- **MD5:** `{info.get('md5')}`  ", f"- **SHA-256:** `{info.get('sha256')}`  ",
+          f"- **Functions:** {info.get('functions')}  ",
+          "", "## Inferred capabilities"]
+    md.append("\n".join(f"- {c}" for c in caps) if caps else "- None clearly indicated by imports/strings.")
+    md.append(tbl("Suspicious imports", ov["suspicious_imports"]))
+    md.append(tbl("Cryptographic / encoding constants", crypto["algorithms"]))
+    if vulns["sites"]:
+        md.append("\n### Dangerous call sites (top)\n")
+        md.append("| Severity | API | Caller | Call site |")
+        md.append("|---|---|---|---|")
+        for s in vulns["sites"][:25]:
+            md.append(f"| {s['severity']} | `{s['api']}` | {s['caller'] or '?'} | `{s['call_site']}` |")
+        md.append("")
+    md.append("\n## Indicators of compromise (IOCs)\n")
+    labels = {"urls": "URLs", "ipv4": "IPv4 addresses", "domains": "Domains", "emails": "Emails",
+              "win_paths": "Windows paths", "unix_paths": "Unix paths", "registry": "Registry keys",
+              "registry_run": "Run keys (persistence)", "mutexes": "Mutexes", "bitcoin": "Crypto wallets"}
+    any_ioc = False
+    for k, lbl in labels.items():
+        if iocs.get(k):
+            any_ioc = True
+            md.append(tbl(lbl, iocs[k]))
+    if not any_ioc:
+        md.append("No network, filesystem or persistence indicators were found in strings.\n")
+    md.append("\n---\n*Generated by Ghidra-MCP by Sai. Heuristic triage - confirm findings manually.*\n")
+    report = "\n".join(md)
+    res = {"capabilities": caps, "crypto": crypto["algorithms"],
+           "suspicious_imports": ov["suspicious_imports"],
+           "dangerous_call_sites": vulns["total"], "iocs": iocs, "report_markdown": report}
+    if output_path:
+        path = _safe_write_path(output_path, overwrite)
+        Path(path).write_text(report, encoding="utf-8")
+        res["written"] = path
+    return res
+
+
+# --- Live debugging (gdb/MI, opt-in, Linux) ---
+_MI_PAIR = re.compile(r'(\w[\w-]*)="((?:[^"\\]|\\.)*)"')
+
+
+def _mi_unescape(s: str) -> str:
+    return s.encode("utf-8").decode("unicode_escape", "replace")
+
+
+def _mi_fields(line: str) -> dict:
+    return {k: v for k, v in _MI_PAIR.findall(line)}
+
+
+class GdbSession:
+    """Thin gdb/MI2 wrapper. Maps Ghidra static addresses to runtime addresses via the load slide
+    computed at the first stop, so breakpoints can be set on the addresses seen in the listing."""
+
+    _EOF = object()
+
+    def __init__(self, path: str, args: list, static_entry: Optional[int]):
+        import subprocess
+        import threading
+        import queue
+        self.path = path
+        self.exited = False
+        self.last_stop: dict = {}
+        self.slide = 0
+        self.static_entry = static_entry
+        self._q = queue.Queue()
+        self.proc = subprocess.Popen(
+            ["gdb", "-q", "-nx", "--interpreter=mi2", "--args", path, *[str(a) for a in args]],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            text=True, bufsize=1)
+        self._reader = threading.Thread(target=self._pump, daemon=True)
+        self._reader.start()
+        self._until_prompt(20)
+
+    def _pump(self):
+        try:
+            for line in self.proc.stdout:
+                self._q.put(line.rstrip("\n"))
+        finally:
+            self._q.put(self._EOF)
+
+    def _get(self, timeout):
+        import queue
+        try:
+            return self._q.get(timeout=timeout)
+        except queue.Empty:
+            return None
+
+    def _drain(self):
+        """Discard any buffered output left over from a previous command (gdb leaves a trailing
+        prompt after async *stopped records), so each new command reads from a clean stream."""
+        import queue
+        while True:
+            try:
+                self._q.get_nowait()
+            except queue.Empty:
+                break
+
+    def _until_prompt(self, timeout):
+        recs = []
+        while True:
+            ln = self._get(timeout)
+            if ln is None or ln is self._EOF:
+                break
+            if ln in ("(gdb) ", "(gdb)"):
+                break
+            recs.append(ln)
+        return recs
+
+    def _send(self, cmd):
+        self._drain()
+        self.proc.stdin.write(cmd + "\n")
+        self.proc.stdin.flush()
+
+    def cmd(self, cmd, timeout=30):
+        self._send(cmd)
+        return self._until_prompt(timeout)
+
+    def console(self, cmd, timeout=30):
+        recs = self.cmd(f'-interpreter-exec console "{cmd}"', timeout)
+        return "".join(_mi_unescape(r[2:-1]) for r in recs if r.startswith("~"))
+
+    def run_to_stop(self, cmd, timeout=120):
+        self._send(cmd)
+        recs = []
+        while True:
+            ln = self._get(timeout)
+            if ln is None or ln is self._EOF:
+                break
+            recs.append(ln)
+            if ln.startswith(("*stopped", "^error", "^exit")):
+                break
+        # consume the trailing ^done / prompt that follows the stop, briefly
+        while True:
+            ln = self._get(0.4)
+            if ln is None or ln is self._EOF or ln in ("(gdb) ", "(gdb)"):
+                break
+        return self._digest(recs)
+
+    def _digest(self, recs):
+        info = {"records": recs[-6:]}
+        for r in recs:
+            if r.startswith("*stopped"):
+                f = _mi_fields(r)
+                self.last_stop = f
+                info["reason"] = f.get("reason")
+                if "addr" in f:
+                    info["pc"] = f["addr"]
+                if "func" in f:
+                    info["func"] = f.get("func")
+                if "line" in f:
+                    info["line"] = f.get("line")
+                if f.get("reason", "").startswith("exited"):
+                    self.exited = True
+                    info["exit_code"] = f.get("exit-code", "0")
+            elif r.startswith("^error"):
+                info["error"] = _mi_fields(r).get("msg", r)
+        return info
+
+    def mi(self, cmd, timeout=30):
+        self._send(cmd)
+        return self._until_prompt(timeout)
+
+    def mi_value(self, cmd, timeout=30):
+        for r in self.mi(cmd, timeout):
+            if r.startswith("^done"):
+                return _mi_fields(r).get("value")
+        return None
+
+    def pc(self):
+        v = self.mi_value("-data-evaluate-expression $pc") or ""
+        m = re.search(r"0x[0-9a-fA-F]+", v)
+        return int(m.group(0), 16) if m else 0
+
+    def registers(self):
+        names = []
+        for r in self.mi("-data-list-register-names"):
+            if r.startswith("^done") and "register-names=" in r:
+                names = re.findall(r'"([^"]*)"', r.split("register-names=", 1)[1])
+        vals = {}
+        for r in self.mi("-data-list-register-values x"):
+            if r.startswith("^done"):
+                for num, val in re.findall(r'number="(\d+)",value="([^"]+)"', r):
+                    i = int(num)
+                    if i < len(names) and names[i]:
+                        vals[names[i]] = val
+        return vals
+
+    def read_bytes(self, rt, length):
+        for r in self.mi(f"-data-read-memory-bytes 0x{rt:x} {int(length)}"):
+            if r.startswith("^done"):
+                m = re.search(r'contents="([0-9a-fA-F]+)"', r)
+                if m:
+                    h = m.group(1)
+                    return " ".join(h[i:i + 2] for i in range(0, len(h), 2))
+        return ""
+
+    def backtrace(self, limit):
+        out = []
+        for r in self.mi(f"-stack-list-frames 0 {max(0, int(limit) - 1)}"):
+            if r.startswith("^done"):
+                for lvl, addr, func in re.findall(r'level="(\d+)",addr="([^"]+)",func="([^"]*)"', r):
+                    out.append(f"#{lvl} {addr} {func}")
+        return out
+
+    def evaluate(self, expr):
+        esc = expr.replace("\\", "\\\\").replace('"', '\\"')
+        return self.mi_value(f'-data-evaluate-expression "{esc}"')
+
+    def compute_slide(self):
+        if self.static_entry:
+            runtime = self.pc()
+            if runtime:
+                self.slide = runtime - self.static_entry
+        return self.slide
+
+    def to_runtime(self, static_addr: int) -> int:
+        return static_addr + self.slide
+
+    def to_static(self, runtime_addr: int) -> int:
+        return runtime_addr - self.slide
+
+    def close(self):
+        try:
+            self.cmd("-gdb-exit", 5)
+        except Exception:
+            pass
+        try:
+            self.proc.terminate()
+        except Exception:
+            pass
+
+
+def _require_debugger():
+    import shutil
+    if S.gdb is None:
+        raise RuntimeError("No debug session. Start one with debug_start first.")
+    if shutil.which("gdb") is None:
+        raise RuntimeError("gdb is not installed.")
+
+
+def _static_entry_offset(p) -> Optional[int]:
+    try:
+        eps = list(p.getSymbolTable().getExternalEntryPointIterator())
+        if eps:
+            return int(eps[0].getOffset())
+    except Exception:
+        pass
+    for nm in ("_start", "entry", "main", "mainCRTStartup"):
+        f = _find_function_by_name(p, nm)
+        if f is not None:
+            return int(f.getEntryPoint().getOffset())
+    return None
+
+
+@tool
+def debug_start(args: Optional[list] = None, stop_at: str = "entry",
+                program: Optional[str] = None) -> dict:
+    """Launch the current program under gdb (Linux, opt-in) and stop at its entry point, so you can
+    set breakpoints on the addresses you see in Ghidra. RUNS THE BINARY - use a disposable VM.
+    args: command-line arguments. stop_at: 'entry' (default) or a Ghidra address / symbol."""
+    import shutil
+    if shutil.which("gdb") is None:
+        raise RuntimeError("gdb is not installed. On Debian/Kali: sudo apt install gdb")
+    p = _prog(program)
+    exe = str(p.getExecutablePath())
+    if not exe or not os.path.isfile(exe):
+        raise RuntimeError(f"Original executable not found on this host: {exe!r}. The debugger runs "
+                           "the real file the program was imported from; it must exist locally.")
+    if S.gdb is not None:
+        S.gdb.close()
+        S.gdb = None
+    static_entry = _static_entry_offset(p)
+    sess = GdbSession(exe, args or [], static_entry)
+    # 'starti' stops at the very first instruction regardless of PIE/ASLR, so the load slide can be
+    # computed before any Ghidra address is mapped. _drain() keeps the MI stream synchronized.
+    info = sess.run_to_stop('-interpreter-exec console "starti"')
+    S.gdb = sess
+    slide = sess.compute_slide()
+    info["load_slide"] = hex(slide)
+    if stop_at != "entry":
+        try:
+            rt = sess.to_runtime(int(_addr(p, stop_at).getOffset()))
+            sess.cmd(f"-break-insert -t *0x{rt:x}")
+            info = sess.run_to_stop("-exec-continue")
+            info["load_slide"] = hex(slide)
+            info["stopped_at_request"] = stop_at
+        except Exception as e:
+            info["stop_at_warning"] = f"could not run to {stop_at}: {e}"
+    info["note"] = ("Ghidra addresses are mapped to runtime using load_slide. Use debug_breakpoint "
+                    "with the address from the listing.")
+    return info
+
+
+@tool
+def debug_breakpoint(address: str, temporary: bool = False, runtime: bool = False,
+                     program: Optional[str] = None) -> dict:
+    """Set a breakpoint. address is a Ghidra listing address or symbol (mapped to runtime via the
+    load slide) unless runtime=True. temporary=True removes it after the first hit."""
+    _require_debugger()
+    p = _prog(program)
+    if runtime:
+        rt = int(address, 16) if isinstance(address, str) else int(address)
+    else:
+        rt = S.gdb.to_runtime(int(_addr(p, address).getOffset()))
+    flag = "-t " if temporary else ""
+    recs = S.gdb.cmd(f"-break-insert {flag}*0x{rt:x}")
+    f = {}
+    for r in recs:
+        if "bkpt=" in r or r.startswith("^done"):
+            f = _mi_fields(r)
+    return {"runtime_address": hex(rt), "static_address": str(address), "result": f or recs[-3:]}
+
+
+@tool
+def debug_continue(program: Optional[str] = None) -> dict:
+    """Continue execution until the next breakpoint, signal or exit."""
+    _require_debugger()
+    return S.gdb.run_to_stop("-exec-continue")
+
+
+@tool
+def debug_step(program: Optional[str] = None) -> dict:
+    """Step one source/decompiler-level step over calls (gdb 'next')."""
+    _require_debugger()
+    return S.gdb.run_to_stop("-exec-next")
+
+
+@tool
+def debug_stepi(count: int = 1, program: Optional[str] = None) -> dict:
+    """Step one machine instruction, into calls (gdb 'stepi'). count repeats it."""
+    _require_debugger()
+    info = {}
+    for _ in range(max(1, count)):
+        info = S.gdb.run_to_stop("-exec-step-instruction")
+        if S.gdb.exited:
+            break
+    return info
+
+
+@tool
+def debug_finish(program: Optional[str] = None) -> dict:
+    """Run until the current function returns (gdb 'finish')."""
+    _require_debugger()
+    return S.gdb.run_to_stop("-exec-finish")
+
+
+@tool
+def debug_registers(program: Optional[str] = None) -> dict:
+    """Show the CPU registers at the current stop, with each program-counter value also mapped back
+    to its Ghidra (static) address."""
+    _require_debugger()
+    regs = S.gdb.registers()
+    pc = S.gdb.pc()
+    return {"registers": regs, "pc_runtime": hex(pc),
+            "pc_static": hex(S.gdb.to_static(pc)) if pc else None}
+
+
+@tool
+def debug_read_memory(address: str, length: int = 64, runtime: bool = False,
+                      program: Optional[str] = None) -> dict:
+    """Read live memory. address is a Ghidra address/symbol (mapped) unless runtime=True. Returns hex."""
+    _require_debugger()
+    p = _prog(program)
+    length = max(1, min(int(length), 4096))
+    if runtime:
+        rt = int(address, 16) if isinstance(address, str) else int(address)
+    else:
+        rt = S.gdb.to_runtime(int(_addr(p, address).getOffset()))
+    return {"runtime_address": hex(rt), "length": length, "hex": S.gdb.read_bytes(rt, length)}
+
+
+@tool
+def debug_backtrace(limit: int = 20, program: Optional[str] = None) -> dict:
+    """Show the current call stack (gdb 'backtrace')."""
+    _require_debugger()
+    return {"backtrace": S.gdb.backtrace(limit)}
+
+
+@tool
+def debug_evaluate(expression: str, program: Optional[str] = None) -> dict:
+    """Evaluate a gdb expression (e.g. '$rax', '*(int*)$rsp', '$pc'). Read-only inspection helper."""
+    _require_debugger()
+    return {"expression": expression, "value": S.gdb.evaluate(expression)}
+
+
+@tool
+def debug_status(program: Optional[str] = None) -> dict:
+    """Report whether a debug session is active, the load slide, and the last stop reason."""
+    if S.gdb is None:
+        return {"active": False}
+    return {"active": True, "target": S.gdb.path, "exited": S.gdb.exited,
+            "load_slide": hex(S.gdb.slide), "last_stop": S.gdb.last_stop}
+
+
+@tool
+def debug_stop(program: Optional[str] = None) -> dict:
+    """Kill the debug session and the target process."""
+    if S.gdb is None:
+        return {"stopped": False, "note": "no active session"}
+    S.gdb.close()
+    S.gdb = None
+    return {"stopped": True}
+
+
+# --- Semantic code search (local embeddings via Ollama, keyword fallback) ---
+def _ollama_host() -> str:
+    h = os.environ.get("GHIDRA_MCP_OLLAMA_HOST") or os.environ.get("OLLAMA_HOST") or "http://127.0.0.1:11434"
+    if not h.startswith("http"):
+        h = "http://" + h
+    return h.rstrip("/")
+
+
+def _embed_model() -> str:
+    return os.environ.get("GHIDRA_MCP_EMBED_MODEL", "nomic-embed-text")
+
+
+def _ollama_available(model: str) -> bool:
+    import urllib.request
+    try:
+        with urllib.request.urlopen(_ollama_host() + "/api/tags", timeout=4) as r:
+            names = [m.get("name", "") for m in json.loads(r.read()).get("models", [])]
+        return any(n == model or n.split(":")[0] == model for n in names)
+    except Exception:
+        return False
+
+
+def _ollama_embed(texts: list, model: str) -> list:
+    import urllib.request
+    url = _ollama_host() + "/api/embeddings"
+    out = []
+    for t in texts:
+        body = json.dumps({"model": model, "prompt": t[:8000]}).encode()
+        req = urllib.request.Request(url, body, {"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=120) as r:
+            out.append(json.loads(r.read())["embedding"])
+    return out
+
+
+def _cosine(a, b) -> float:
+    import math
+    s = sum(x * y for x, y in zip(a, b))
+    na = math.sqrt(sum(x * x for x in a))
+    nb = math.sqrt(sum(y * y for y in b))
+    return s / (na * nb) if na and nb else 0.0
+
+
+_WORD_RX = re.compile(r"[A-Za-z_][A-Za-z0-9_]{2,}")
+
+
+def _keyword_score(query_tokens, text: str) -> float:
+    toks = [t.lower() for t in _WORD_RX.findall(text)]
+    if not toks:
+        return 0.0
+    from collections import Counter
+    c = Counter(toks)
+    score = 0.0
+    for q in query_tokens:
+        score += c.get(q, 0)
+        if q in text.lower():
+            score += 0.5
+    return score
+
+
+def _function_text(p, f) -> str:
+    parts = [str(f.getName(True)), str(f.getPrototypeString(False, False))]
+    try:
+        parts.append(str(_decompile(p, f, 20).getDecompiledFunction().getC())[:1800])
+    except Exception:
+        pass
+    try:
+        parts += [str(c.getName()) for c in f.getCalledFunctions(_monitor())][:12]
+    except Exception:
+        pass
+    return "\n".join(parts)
+
+
+@tool
+def semantic_index(program: Optional[str] = None, max_functions: int = 1500,
+                   rebuild: bool = False) -> dict:
+    """Build a searchable index of the program's functions (name, signature, decompiled C, callees)
+    for semantic_search. Uses a local Ollama embedding model if one is available (nothing leaves the
+    machine); otherwise it falls back to offline keyword search. Cached per program for the session."""
+    p = _prog(program)
+    key = _path_of(p)
+    if not rebuild and key in S.semantic:
+        idx = S.semantic[key]
+        return {"mode": idx["mode"], "model": idx.get("model"), "functions": len(idx["items"]),
+                "note": "already indexed (rebuild=True to refresh)"}
+    model = _embed_model()
+    use_embed = _ollama_available(model)
+    items, n = [], 0
+    for f in p.getFunctionManager().getFunctions(True):
+        if f.isThunk() or f.isExternal():
+            continue
+        n += 1
+        if n > max_functions:
+            break
+        items.append({"entry": str(f.getEntryPoint()), "name": str(f.getName(True)),
+                      "sig": str(f.getPrototypeString(False, False)),
+                      "text": _function_text(p, f), "vec": None})
+    mode = "keyword"
+    if use_embed and items:
+        try:
+            vecs = _ollama_embed([it["text"] for it in items], model)
+            for it, v in zip(items, vecs):
+                it["vec"] = v
+            mode = "embedding"
+        except Exception:
+            mode = "keyword"
+    S.semantic[key] = {"mode": mode, "model": model if mode == "embedding" else None, "items": items}
+    return {"mode": mode, "model": S.semantic[key]["model"], "functions": len(items),
+            "note": ("Local embeddings via Ollama." if mode == "embedding" else
+                     f"Offline keyword search (no '{model}' model in Ollama; run "
+                     f"`ollama pull {model}` for semantic ranking).")}
+
+
+@tool
+def semantic_search(query: str, top_k: int = 10, program: Optional[str] = None,
+                    max_functions: int = 1500) -> dict:
+    """Find the functions most related to a natural-language query, e.g. 'decrypts the configuration',
+    'parses the network packet', 'checks the license key'. Builds the index on first use. Uses local
+    embeddings if available, otherwise offline keyword ranking."""
+    p = _prog(program)
+    key = _path_of(p)
+    if key not in S.semantic:
+        semantic_index.__wrapped__(program, max_functions, False)
+    idx = S.semantic[key]
+    items = idx["items"]
+    results = []
+    if idx["mode"] == "embedding":
+        try:
+            qv = _ollama_embed([query], idx["model"])[0]
+            for it in items:
+                if it["vec"]:
+                    results.append((_cosine(qv, it["vec"]), it))
+        except Exception:
+            idx["mode"] = "keyword"
+    if idx["mode"] != "embedding" or not results:
+        qtok = [t.lower() for t in _WORD_RX.findall(query)] or [query.lower()]
+        results = [(_keyword_score(qtok, it["text"]), it) for it in items]
+    results.sort(key=lambda x: -x[0])
+    hits = [{"score": round(float(sc), 4), "name": it["name"], "entry": it["entry"], "signature": it["sig"]}
+            for sc, it in results[:top_k] if sc > 0]
+    return {"mode": idx["mode"], "query": query, "matches": hits,
+            "note": "" if hits else "No matches; try semantic_index(rebuild=True) or different wording."}
 
 
 # --- Entrypoint ---

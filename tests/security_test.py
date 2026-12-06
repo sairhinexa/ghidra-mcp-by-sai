@@ -31,6 +31,7 @@ async def run(code_exec: bool):
     proj = tempfile.mkdtemp(prefix="ghmcp_sec_")
     env = dict(os.environ, GHIDRA_MCP_PROJECT_DIR=proj, GHIDRA_MCP_PROJECT_NAME="SEC")
     env.pop("GHIDRA_MCP_ENABLE_CODE_EXEC", None)
+    env.pop("GHIDRA_MCP_ENABLE_DEBUGGER", None)
     env.pop("GHIDRA_MCP_ALLOWED_DIRS", None)
     if code_exec:
         env["GHIDRA_MCP_ENABLE_CODE_EXEC"] = "1"
@@ -40,8 +41,10 @@ async def run(code_exec: bool):
             await s.initialize()
             names = {t.name for t in (await s.list_tools()).tools}
             gated = {"execute_python", "write_script", "run_script"}
+            debug = {t for t in names if t.startswith("debug_")}
             if not code_exec:
                 check("code-exec tools hidden by default", not (gated & names), str(gated & names))
+                check("debugger tools off unless enabled", not debug, str(debug))
                 return
             check("code-exec tools exposed when enabled", gated <= names)
             r0 = await s.call_tool("import_file", {"path": TARGET})

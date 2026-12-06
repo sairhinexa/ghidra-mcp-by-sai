@@ -1,4 +1,5 @@
 ﻿mcp==1.30.0   # tested; mcp 2.x renamed FastMCP
+uvicorn       # HTTP transport (also a transitive dependency of mcp)
 # Install these two from the Ghidra distribution for version-matched builds:
 #   <GHIDRA>\Ghidra\Features\PyGhidra\pypkg\dist\pyghidra-3.2.0-py3-none-any.whl
 #   <GHIDRA>\Ghidra\Features\PyGhidra\pypkg\dist\jpype1-1.5.2-cp313-cp313-win_amd64.whl

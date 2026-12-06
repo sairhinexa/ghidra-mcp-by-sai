@@ -1,0 +1,15 @@
+.venv/
+projects/
+.ghidra-user/
+__pycache__/
+exports/
+tests/
+*.log
+*.bak*
+.git/
+.gitignore
+.gitattributes
+*.md
+install_windows.ps1
+install_linux.sh
+uninstall_old_ghidra_mcp.sh
