@@ -1,4 +1,4 @@
-# Ghidra-MCP by Sai: Security Audit Report
+# Ghidra-MCP: Security Audit Report
 
 | | |
 |---|---|

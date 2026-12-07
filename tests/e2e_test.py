@@ -73,7 +73,7 @@ async def main():
                 await call(s, "rename_variable", function="sai_renamed_fn", old_name=vars_[0]["name"], new_name="sai_var")
                 await call(s, "set_variable_type", function="sai_renamed_fn", variable="sai_var", data_type="int")
             await call(s, "set_function_signature", target="sai_renamed_fn", prototype="int sai_renamed_fn(int a, char * b)")
-            await call(s, "set_comment", address=f0["entry"], comment="Analyzed by Ghidra-MCP by Sai", comment_type="plate")
+            await call(s, "set_comment", address=f0["entry"], comment="Analyzed by Ghidra-MCP", comment_type="plate")
             await call(s, "set_comment", address=f0["entry"], comment="eol note")
             await call(s, "get_comments", start=f0["entry"])
             await call(s, "decompile_function", target="sai_renamed_fn")

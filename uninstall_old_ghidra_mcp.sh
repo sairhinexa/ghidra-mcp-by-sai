@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Find and remove OLD / third-party Ghidra MCP installs (e.g. the GhidraMCP GUI plugin + its Python
-# bridge) before installing Ghidra-MCP by Sai. Ghidra itself is NOT removed.
+# bridge) before installing Ghidra-MCP. Ghidra itself is NOT removed.
 #
 #   ./uninstall_old_ghidra_mcp.sh          # dry run: only LISTS what it found
 #   ./uninstall_old_ghidra_mcp.sh --yes    # removes everything it listed
@@ -24,8 +24,8 @@ for d in "$H"/.ghidra/.ghidra_*/Extensions "$H"/.config/ghidra/*/Extensions \
 done
 
 # 2. Plugin zips / bridge scripts / cloned repos of known THIRD-PARTY projects only.
-#    Never touches Ghidra-MCP by Sai (any folder holding ghidra_mcp_server.py) or project data.
-is_ours() {   # $1 = path; true if it is / contains / sits inside a Ghidra-MCP by Sai install
+#    Never touches Ghidra-MCP (any folder holding ghidra_mcp_server.py) or project data.
+is_ours() {   # $1 = path; true if it is / contains / sits inside a Ghidra-MCP install
   local p="$1"
   while [ -n "$p" ] && [ "$p" != "/" ] && [ "$p" != "$H" ]; do
     [ -f "$p/ghidra_mcp_server.py" ] && return 0

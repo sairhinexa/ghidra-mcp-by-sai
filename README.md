@@ -1,4 +1,4 @@
-# Ghidra-MCP by Sai
+# Ghidra-MCP
 
 **Reverse-engineer with Ghidra 12.2 by talking to Claude.** This is a headless Model Context Protocol server that exposes 123 Ghidra tools (111 with the opt-in debugger off) to Claude Desktop, Claude Code or any MCP client:
 - import and auto-analysis

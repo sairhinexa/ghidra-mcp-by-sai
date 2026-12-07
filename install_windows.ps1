@@ -1,6 +1,6 @@
-﻿<#
+<#
 .SYNOPSIS
-  Ghidra-MCP by Sai: one-step installer for Windows 10/11.
+  Ghidra-MCP: one-step installer for Windows 10/11.
 
 .DESCRIPTION
   Run from the folder that contains ghidra_mcp_server.py:

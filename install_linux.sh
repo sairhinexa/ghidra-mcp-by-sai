@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Ghidra-MCP by Sai - installer for Kali Linux (also Debian / Ubuntu / Parrot)
+# Ghidra-MCP - installer for Kali Linux (also Debian / Ubuntu / Parrot)
 #
 # Usage (from the folder that contains ghidra_mcp_server.py):
 #     chmod +x install_linux.sh && ./install_linux.sh
@@ -132,7 +132,7 @@ fi
 # ---------------------------------------------------------------- 5. launcher
 cat > "$PREFIX/run_ghidra_mcp.sh" <<EOF
 #!/usr/bin/env bash
-# Ghidra-MCP by Sai launcher (stdio MCP server)
+# Ghidra-MCP launcher (stdio MCP server)
 export GHIDRA_INSTALL_DIR="$GHIDRA_DIR"
 export JAVA_HOME="$JAVA_HOME_SEL"
 export GHIDRA_MCP_PROJECT_DIR="\${GHIDRA_MCP_PROJECT_DIR:-$PREFIX/projects}"
@@ -146,7 +146,7 @@ chmod +x "$PREFIX/run_ghidra_mcp.sh"
 # HTTP launcher (network mode, default port 8082, bearer-token protected)
 cat > "$PREFIX/run_ghidra_mcp_http.sh" <<EOF
 #!/usr/bin/env bash
-# Ghidra-MCP by Sai - HTTP mode. Override: GHIDRA_MCP_HOST (default 127.0.0.1; 0.0.0.0 = LAN),
+# Ghidra-MCP - HTTP mode. Override: GHIDRA_MCP_HOST (default 127.0.0.1; 0.0.0.0 = LAN),
 # GHIDRA_MCP_PORT (default 8082), GHIDRA_MCP_TOKEN, GHIDRA_MCP_TLS_CERT / GHIDRA_MCP_TLS_KEY.
 exec "$PREFIX/run_ghidra_mcp.sh" --transport http \\
      --host "\${GHIDRA_MCP_HOST:-127.0.0.1}" --port "\${GHIDRA_MCP_PORT:-8082}" "\$@"
@@ -166,7 +166,7 @@ if [ "${HTTP_SERVICE:-0}" = "1" ]; then
   mkdir -p "$HOME/.config/systemd/user"
   cat > "$HOME/.config/systemd/user/ghidra-mcp-http.service" <<EOF
 [Unit]
-Description=Ghidra-MCP by Sai (HTTP, port ${HTTP_PORT:-8082})
+Description=Ghidra-MCP (HTTP, port ${HTTP_PORT:-8082})
 After=network-online.target
 StartLimitIntervalSec=0
 

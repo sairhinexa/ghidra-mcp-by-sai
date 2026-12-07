@@ -1,4 +1,4 @@
-﻿# Ghidra-MCP by Sai: Installation & User Guide
+# Ghidra-MCP: Installation & User Guide
 
 Drive the **full NSA Ghidra 12.2 reverse-engineering suite from Claude** in plain English. You can import a binary, decompile it, rename things, retype them, patch it, emulate it and export it, without clicking through the Ghidra GUI.
 
@@ -8,7 +8,7 @@ Drive the **full NSA Ghidra 12.2 reverse-engineering suite from Claude** in plai
 
 ## 1. What it is and why it helps
 
-Ghidra-MCP by Sai is a **Model Context Protocol (MCP) server**. It runs Ghidra headless, through PyGhidra, and exposes **123 tools** (111 with the opt-in native debugger left off) that an AI assistant such as Claude Desktop or Claude Code can call.
+Ghidra-MCP is a **Model Context Protocol (MCP) server**. It runs Ghidra headless, through PyGhidra, and exposes **123 tools** (111 with the opt-in native debugger left off) that an AI assistant such as Claude Desktop or Claude Code can call.
 
 | You want to… | Without it | With it |
 |---|---|---|
