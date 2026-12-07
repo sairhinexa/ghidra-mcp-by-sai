@@ -19,6 +19,14 @@ Claude: (binary_overview -> list_imports -> find_string_references -> decompile_
         WriteProcessMemory/CreateRemoteThread, and beacons to a hard-coded URL in FUN_00402310 ...
 ```
 
+## How it works
+
+You ask in plain English; Claude drives a real, headless Ghidra through the Model Context Protocol. The binary under analysis is untrusted, attacker-controlled input, so the dangerous tools are opt-in and file access is fenced by default.
+
+![How Ghidra-MCP works: an MCP client talks to the Ghidra-MCP server over stdio or token-protected HTTP; the server drives headless Ghidra 12.2 in-process. Code-execution and debugger tools are opt-in, file access is fenced, and HTTP requires a bearer token.](docs/ghidra-mcp-arch.png)
+
+<sub>Editable source: [`docs/ghidra-mcp-arch.svg`](docs/ghidra-mcp-arch.svg)</sub>
+
 ## Quick start
 
 ```
