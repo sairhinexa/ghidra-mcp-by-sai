@@ -1,0 +1,85 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1040 660" font-family="ui-sans-serif, Segoe UI, Helvetica, Arial, sans-serif">
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#475569"/>
+    </marker>
+    <marker id="arrowred" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#b91c1c"/>
+    </marker>
+    <style>
+      .title{font-size:26px;font-weight:700;fill:#0f172a}
+      .sub{font-size:14px;fill:#64748b}
+      .hdr{font-size:16px;font-weight:700;fill:#ffffff}
+      .body{font-size:14px;fill:#1e293b}
+      .note{font-size:12px;font-style:italic;fill:#64748b}
+      .lbl{font-size:12px;font-weight:600;fill:#475569}
+      .lbl2{font-size:11px;fill:#64748b}
+      .sec{font-size:14.5px;fill:#14532d}
+    </style>
+  </defs>
+
+  <rect x="0" y="0" width="1040" height="660" fill="#ffffff"/>
+  <text x="520" y="40" text-anchor="middle" class="title">How Ghidra-MCP works</text>
+  <text x="520" y="64" text-anchor="middle" class="sub">You ask in plain English; Claude drives a real, headless Ghidra through the Model Context Protocol.</text>
+
+  <!-- Card A: client -->
+  <rect x="40" y="110" width="270" height="222" rx="12" fill="#ffffff" stroke="#cbd5e1"/>
+  <path d="M40,122 a12,12 0 0 1 12,-12 h246 a12,12 0 0 1 12,12 v30 h-270 z" fill="#6366f1"/>
+  <text x="60" y="140" class="hdr">MCP client</text>
+  <text x="60" y="186" class="body">Claude Desktop</text>
+  <text x="60" y="212" class="body">Claude Code</text>
+  <text x="60" y="238" class="body">or any MCP client</text>
+  <text x="60" y="300" class="note">you ask in plain English</text>
+
+  <!-- Card B: server -->
+  <rect x="385" y="110" width="270" height="222" rx="12" fill="#ffffff" stroke="#cbd5e1"/>
+  <path d="M385,122 a12,12 0 0 1 12,-12 h246 a12,12 0 0 1 12,12 v30 h-270 z" fill="#0ea5e9"/>
+  <text x="405" y="140" class="hdr">Ghidra-MCP server</text>
+  <text x="405" y="184" class="body">123 tools (one Python file)</text>
+  <text x="405" y="210" class="body">triage · crypto · YARA · vulns</text>
+  <text x="405" y="236" class="body">semantic code search</text>
+  <text x="405" y="262" class="body">emulate · patch · diff · export</text>
+  <text x="405" y="288" class="body">live debugger (opt-in)</text>
+
+  <!-- Card C: ghidra -->
+  <rect x="730" y="110" width="270" height="222" rx="12" fill="#ffffff" stroke="#cbd5e1"/>
+  <path d="M730,122 a12,12 0 0 1 12,-12 h246 a12,12 0 0 1 12,12 v30 h-270 z" fill="#dc2626"/>
+  <text x="750" y="140" class="hdr">Ghidra 12.2 (headless)</text>
+  <text x="750" y="184" class="body">PyGhidra + JPype (JVM)</text>
+  <text x="750" y="210" class="body">decompiler · analyzers</text>
+  <text x="750" y="236" class="body">SLEIGH asm · P-code emu</text>
+  <text x="750" y="262" class="body">type archives · scripts</text>
+  <text x="750" y="288" class="body">project: saved, undo/redo</text>
+
+  <!-- Arrow A <-> B -->
+  <line x1="312" y1="212" x2="383" y2="212" stroke="#475569" stroke-width="2" marker-start="url(#arrow)" marker-end="url(#arrow)"/>
+  <text x="347" y="196" text-anchor="middle" class="lbl">MCP</text>
+  <text x="347" y="232" text-anchor="middle" class="lbl2">stdio / HTTP+token</text>
+
+  <!-- Arrow B <-> C -->
+  <line x1="657" y1="212" x2="728" y2="212" stroke="#475569" stroke-width="2" marker-start="url(#arrow)" marker-end="url(#arrow)"/>
+  <text x="692" y="196" text-anchor="middle" class="lbl">in-process</text>
+  <text x="692" y="232" text-anchor="middle" class="lbl2">JVM calls</text>
+
+  <!-- Untrusted binary -->
+  <rect x="730" y="372" width="270" height="86" rx="10" fill="#fef2f2" stroke="#b91c1c" stroke-width="1.5" stroke-dasharray="6 4"/>
+  <text x="750" y="398" class="body" font-weight="700" fill="#b91c1c">Untrusted binary (the target)</text>
+  <text x="750" y="422" class="body" fill="#7f1d1d">strings &amp; symbols are attacker-controlled</text>
+  <text x="750" y="443" class="body" fill="#7f1d1d">→ a prompt-injection channel at the AI</text>
+  <line x1="865" y1="372" x2="865" y2="334" stroke="#b91c1c" stroke-width="2" marker-end="url(#arrowred)"/>
+  <text x="878" y="356" class="lbl2" fill="#b91c1c">import &amp; analyze</text>
+
+  <!-- transports note under client -->
+  <text x="175" y="372" text-anchor="middle" class="lbl2">same machine (stdio), or</text>
+  <text x="175" y="390" text-anchor="middle" class="lbl2">remote VM / Docker (HTTP + bearer token)</text>
+
+  <!-- Security panel -->
+  <rect x="40" y="486" width="960" height="150" rx="12" fill="#f0fdf4" stroke="#16a34a"/>
+  <path d="M40,498 a12,12 0 0 1 12,-12 h936 a12,12 0 0 1 12,12 v26 h-960 z" fill="#16a34a"/>
+  <text x="60" y="516" class="hdr">Secure by default</text>
+  <text x="66" y="556" class="sec">●  Code-execution &amp; debugger tools are opt-in</text>
+  <text x="66" y="590" class="sec">●  File access fenced from keys, browser &amp; shell files</text>
+  <text x="540" y="556" class="sec">●  HTTP bearer token, never logged; no plain-HTTP LAN</text>
+  <text x="540" y="590" class="sec">●  Headless by design → run malware in a disposable VM</text>
+  <text x="66" y="620" class="note">Full threat model and test evidence ship in the repo (SECURITY_AUDIT.md).</text>
+</svg>
